@@ -11,7 +11,8 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 - **The Baalda command line (beta, #435).** `baalda` keeps a vault in sync with a folder on a computer with no
   screen, such as a server: for AI agents, backups and team folders. Sign in as yourself with a short code you
   allow in the app or a browser, or use an agent's token. It syncs both ways by default, or keeps a read-only copy
-  with `--mode mirror`. See `docs/CLI.md`.
+  with `--mode mirror`, once, all the time, or in the background (`--background`, `baalda stop`). It runs on
+  macOS, Windows and Linux. See `docs/CLI.md`.
 - **Watch video on the start screen.** A "Watch video" button beside the start question opens a short how-to video
   inside the app. It can be made small in a corner or closed at any time.
 - **A Plus plan**, between Free and Team, for one or two people who need more room: one price for the account,
@@ -83,6 +84,32 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
   vault it is about, and keeps the self-hosted server one click away. The top bar is flat, with a line under it.
 
 ### Fixed
+- **Exporting a vault, folder or note to the place it is already in makes a copy beside it.** It used to empty the
+  original. Importing or exporting a folder into itself no longer goes on without end, and big files import without
+  using much memory.
+- **Turning on sync is faster**, most of all for a small vault.
+- **New notes keep their name and text** when they are renamed, moved, deleted or edited in the first seconds after
+  they are made, also on teammates' computers.
+- **A deleted note stays deleted.** A note, folder or file deleted or renamed on disk at the same moment a teammate's
+  change came in could come back for everyone.
+- **Pictures whose name ends in the wrong type now sync.** A JPEG saved as `.png`, for example, stayed on one computer.
+- **Less needless asking in the background**: the app no longer repeats requests that can't succeed yet.
+- **AI tools** get a plain answer when a vault is full, and no longer have to name the vault when they reach only one.
+- **Many notes renamed at once arrive everywhere.** After a script or an AI renamed most of a vault's notes, other
+  computers could keep the old names.
+- **A vault folder that OneDrive, iCloud or Dropbox also copies**, or that two apps have open, no longer ends up with the same
+  text twice in a note.
+- **Every note opens**, however deeply its text is nested, and notes or sync rules with very odd text no longer slow the app.
+- **A note renamed from "Untitled" is found by its new name** in search and by AI tools.
+- **Your vaults and settings are kept** when the computer goes off or the disk is full while they are being saved.
+- **Picking a suggestion for `[[` no longer adds two brackets too many.**
+- **Two programs writing the same note at the same time keep every edit.** When programs or AI tools on two computers
+  changed one note many times a second, some lines could go missing.
+- **The command line on your own server.** It now also works when the server doesn't use vault keys, keeps each folder
+  with the server it belongs to, never syncs one folder twice, and says so when the vault was deleted.
+- **New vaults show up by themselves.** A vault you make, join or lose on another computer or with the command line now
+  appears in (or leaves) your vault list at once, with no restart.
+- **Signing in a command line looks right.** The code box and buttons in the app and on the web page match the rest.
 - **Deleting the vault you have open works on Windows.** Windows refused to move the folder while Baalda still had
   files open in it.
 - **Notes an AI moves land in one place on Windows.** When a note or folder was moved by someone else (or an AI

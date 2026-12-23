@@ -9,7 +9,7 @@
 import { DIFF_EQUAL } from "diff-match-patch";
 import * as Y from "yjs";
 import { isBlankTruncation } from "./blankFile";
-import { applyDiff, changeRatio, computeDiff, withoutPullInsertions } from "./diff";
+import { applyFileDiff, dropInsertsOf, fileEditIds, changeRatio, computeDiff, rebaseDiff, withoutPullInsertions, type Diff } from "./diff";
 import { markLocalEdit } from "./localEdits";
 import { emptyFileRefiller, isReadOnlyDoc, readOnlyCopyKeeper } from "./readOnlyDocs";
 import {
@@ -21,6 +21,27 @@ import {
   type BridgeIO,
   type NoteBridgeOptions,
 } from "./types";
+
+/** How long a file another copy of the doc wrote may stay ahead of its edits. */
+const SHARED_FILE_WAIT_MS = 10_000;
+const SHARED_FILE_LOOK_MS = 1_000;
+/** How long after reading a file its text may still turn out to be a teammate's. */
+const FILE_EDIT_WATCH_MS = 60_000;
+
+/** A file edit just taken into a doc, watched for the same edit from the server. */
+interface FileEdit {
+  /** The id its characters carry (`applyFileDiff`). */
+  id: number;
+  /** The doc without it: as it was, plus everything that arrived since. */
+  without: Y.Doc;
+  before: Uint8Array;
+  /** What the doc read once the file was in. */
+  text: string;
+  until: number;
+}
+
+/** Per store, by doc: a closed note is a new bridge for every update. */
+const fileEdits = new WeakMap<object, Map<string, FileEdit>>();
 
 export class NoteBridge {
   /** Disk input already merged with a racing peer edit, until the combined
@@ -59,14 +80,20 @@ export class NoteBridge {
    * external editor inside the 300 ms egest window, or a second doc on the same
    * file (a symbolic link, a case variant). The bridge then merges the newer
    * file in, three-way against `state` when it has one, instead of clobbering.
+   * `text` stands in for the state when no doc state ever read those bytes (a
+   * merge that left out what the doc already had): without either, the next
+   * outside write was diffed against the live doc, and a teammate's lines not
+   * yet in the file were deleted for everyone.
    * Null = never observed (or the last read failed): the write is unconditional,
    * as every write was before.
    */
-  private observed: { hash: string; state: Uint8Array | null } | null = null;
-  /** The doc took an update since {@link observed} last recorded a state: the
-   *  live text may be ahead of the bytes that state describes (a teammate's
-   *  edit or a keystroke still inside the egest debounce). */
-  private docMovedSinceObserved = false;
+  private observed: { hash: string; state: Uint8Array | null; text?: string } | null = null;
+  /** {@link observedUpdates} when {@link observed}'s state was taken from the
+   *  live doc; -1 when it came from an older copy of it. Anything but the count
+   *  now means the live text may be ahead of the bytes that state describes (a
+   *  teammate's edit or a keystroke still inside the egest debounce). A plain
+   *  "moved" flag was cleared by recording a state that was ALREADY behind. */
+  private observedAt = -1;
   /** `writeThrough`: the next egest writes unconditionally (a placeholder the
    *  caller knows it is filling), whatever this bridge last observed. */
   private blindNextWrite = false;
@@ -151,6 +178,11 @@ export class NoteBridge {
    *  the same reason: two passes racing `writeFileAtomic` on one path share a
    *  temp file, so an interleave is what lands on the note. See `drainEgest`. */
   private egestInFlight: Promise<void> | null = null;
+  /** Reading the file into the doc and writing the doc to the file take turns.
+   *  Overlapping, the one that finished last recorded what IT saw as what is on
+   *  disk, though the other had moved the file on, and the next outside write
+   *  was merged against the wrong bytes: lines doubled or lost. */
+  private diskTurn: Promise<unknown> = Promise.resolve();
   /** Appends still in flight. Updates are persisted fire-and-forget and
    *  `destroy()` is synchronous, so a bridge torn down right after it applied
    *  ops used to drop them — while `flushEgest` had already put the same text in
@@ -213,7 +245,6 @@ export class NoteBridge {
     this.onDocUpdate = (update) => {
       // Persist every update regardless of origin — it's part of doc history.
       this.observedUpdates++;
-      this.docMovedSinceObserved = true;
       this.logLength++;
       this.logBytes += update.byteLength;
       // Started eagerly (not chained behind the queue): the store's ordering is
@@ -244,6 +275,7 @@ export class NoteBridge {
         })
         .catch((e) => this.reportError(e, "appendUpdate"));
       void this.persistQueue;
+      this.fileEditSeen(update);
     };
 
     this.onTextChange = (_evt, tr) => {
@@ -407,20 +439,13 @@ export class NoteBridge {
       this.lastWrittenHash = await this.hash(fileText);
       // Signed in, no local CRDT, and a non-empty file: the pull is about to
       // decide the doc's text, and the orphan seed only runs when the server
-      // turns out empty. Two cases, deliberately different:
-      //  - a disk base exists and the file no longer hashes to it: PROVEN
-      //    changed since this device last synced it (an external writer) —
-      //    save it aside now, before anything can egest;
-      //  - no base at all (every note of a vault that predates the base, or
-      //    that never egested): NOT evidence of anything. Remember the bytes,
-      //    and decide at the first egest — copy only if what would be written
-      //    actually differs from them. Identical text produces nothing.
-      if (!this.seedOnOpen && fileRead && fileText.trim().length > 0) {
-        if (this.diskBase !== null && this.diskBase !== this.lastWrittenHash) {
-          await this.saveAside(fileText);
-        } else if (this.diskBase === null) {
-          this.unagreedFile = { text: fileText, hash: this.lastWrittenHash };
-        }
+      // turns out empty. Bytes the disk base does not vouch for (changed since,
+      // or no base at all) are remembered, and judged at the first egest: only
+      // text that is really about to be replaced is reported. Reported here, a
+      // new note that had just been typed into read as "Replaced", although
+      // its text was then merged like any edit.
+      if (!this.seedOnOpen && fileRead && fileText.trim().length > 0 && this.diskBase !== this.lastWrittenHash) {
+        this.unagreedFile = { text: fileText, hash: this.lastWrittenHash };
       }
       if (this.seedOnOpen && fileText.length > 0 && this.text.toString() === fileText) {
         this.recordDiskBase(this.lastWrittenHash);
@@ -432,10 +457,15 @@ export class NoteBridge {
 
   /** Record what this bridge just saw on disk (see {@link observed}). A state
    *  of `undefined` keeps the known base when the hash did not move. */
-  private observe(hash: string, state?: Uint8Array | null): void {
+  private observe(
+    hash: string,
+    state?: Uint8Array | null,
+    text?: string,
+    at = this.observedUpdates,
+  ): void {
     if (state === undefined && this.observed?.hash === hash) return;
-    this.observed = { hash, state: state ?? null };
-    if (state) this.docMovedSinceObserved = false;
+    this.observed = { hash, state: state ?? null, text: state ? undefined : text };
+    this.observedAt = state ? at : -1;
   }
 
   /** The doc's full state iff its text is exactly `text` right now — the only
@@ -482,6 +512,20 @@ export class NoteBridge {
     this.recordDiskBase(this.lastWrittenHash);
     this.observe(this.lastWrittenHash, this.stateIfText(fileText));
     return true;
+  }
+
+  /**
+   * The file's bytes were written from text THIS device already sent to the
+   * server (a new note edited while its create was being answered). Hydrating
+   * without a CRDT took those bytes for foreign ones, and the server's copy, our
+   * own older text, replaced the edit. With the sent state as the base the file
+   * is read as an edit of it, so the edit goes up. Call before the server's
+   * state is applied.
+   */
+  fileCameFrom(state: Uint8Array, textHash: string): void {
+    this.unagreedFile = null;
+    this.lastWrittenHash = textHash;
+    this.observe(textHash, state, undefined, -1);
   }
 
   // ---- Pull-before-merge (#200) -----------------------------------------
@@ -700,7 +744,7 @@ export class NoteBridge {
           // A failed pass must not strand the queue behind it.
         }
       }
-      return this.runIngest(base);
+      return this.inDiskTurn(() => this.runIngest(base));
     })();
     this.ingestInFlight = run;
     try {
@@ -710,18 +754,42 @@ export class NoteBridge {
     }
   }
 
+  private inDiskTurn<T>(pass: () => Promise<T>): Promise<T> {
+    const run = this.diskTurn.then(pass);
+    this.diskTurn = run.catch(() => {});
+    return run;
+  }
+
   private async runIngest(base?: Uint8Array): Promise<boolean> {
     if (this.destroyed || !this.ingestDirty) return false;
     this.ingestDirty = false;
 
-    if (base) {
-      // The post-pull reconcile: the base is fixed (the pre-pull state), so the
-      // file is diffed against THAT and replayed on a branch of it, whatever
-      // the pull and any later transaction did to the live doc.
+    // The post-pull reconcile: the base is fixed, so the file is diffed against
+    // THAT and replayed on a branch of it, whatever the pull and any later
+    // transaction did to the live doc. The base is what the file last held when
+    // that is known, else the pre-pull state: a note already loaded may be ahead
+    // of its file when it connects, and taking the pre-pull doc for the file's
+    // base deleted a teammate's lines the file had not been given yet.
+    const fixed = base && (this.observed?.state ?? (this.observed?.text === undefined ? base : null));
+    let prePullText: string | undefined;
+    if (base && fixed !== base) {
+      const pre = new Y.Doc();
+      Y.applyUpdate(pre, base);
+      prePullText = pre.getText("content").toString();
+      pre.destroy();
+    }
+    if (fixed) {
       const branch = new Y.Doc();
-      Y.applyUpdate(branch, base);
+      Y.applyUpdate(branch, fixed);
       try {
-        return await this.mergeDiskRead(() => branch, () => {}, this.everHadContent, true);
+        return await this.mergeDiskRead(
+          () => branch,
+          () => {},
+          this.everHadContent,
+          true,
+          undefined,
+          prePullText,
+        );
       } finally {
         branch.destroy();
       }
@@ -733,7 +801,8 @@ export class NoteBridge {
     // so it is merged three-way against them, exactly like a stale egest
     // (`mergeStaleFile`). Diffed against the live doc instead, the newer text
     // the file never held read as deletions and went to everyone.
-    const seen = this.docMovedSinceObserved && !this.prePull ? (this.observed?.state ?? null) : null;
+    const moved = this.observedAt !== this.observedUpdates;
+    const seen = moved && !this.prePull ? (this.observed?.state ?? null) : null;
     if (seen) {
       const branch = new Y.Doc();
       try {
@@ -762,11 +831,90 @@ export class NoteBridge {
     const stopTracking = () => this.doc.off("beforeTransaction", capture);
     this.doc.on("beforeTransaction", capture);
     try {
-      return await this.mergeDiskRead(() => baseline ?? this.doc, stopTracking, hadContent);
+      return await this.mergeDiskRead(
+        () => baseline ?? this.doc,
+        stopTracking,
+        hadContent,
+        false,
+        this.observed?.text,
+        prePullText,
+      );
     } finally {
       stopTracking();
       (baseline as Y.Doc | null)?.destroy();
     }
+  }
+
+  /**
+   * Remember a file edit for a while. A folder that OneDrive or iCloud also
+   * copies can bring a teammate's text in the file BEFORE the server does; the
+   * file's characters are this device's then, and the same text arrived again.
+   * Once the server's edits alone make the doc read what the file made of it,
+   * the file brought nothing of its own and its characters go (`fileEditSeen`).
+   */
+  private watchFileEdit(id: number, before: Uint8Array): void {
+    const now = Date.now();
+    let mine = fileEdits.get(this.io.persistence);
+    if (!mine) fileEdits.set(this.io.persistence, (mine = new Map()));
+    for (const [d, e] of [...mine]) if (e.until < now) mine.delete(d);
+    const without = new Y.Doc();
+    Y.applyUpdate(without, before);
+    mine.set(this.docId, { id, without, before: Y.encodeStateVector(without), text: this.text.toString(), until: now + FILE_EDIT_WATCH_MS });
+  }
+
+  private fileEditSeen(update: Uint8Array): void {
+    const mine = fileEdits.get(this.io.persistence);
+    const e = mine?.get(this.docId);
+    if (!mine || !e) return;
+    if (e.until < Date.now()) {
+      mine.delete(this.docId);
+      return;
+    }
+    Y.applyUpdate(e.without, update);
+    if (e.without.getText("content").toString() !== e.text) return;
+    mine.delete(this.docId);
+    // The other side took it from ITS file: one of the two lets go, never both.
+    const theirs = fileEditIds(Y.encodeStateAsUpdate(e.without, e.before));
+    if (theirs.some((t) => t >= e.id)) return;
+    // Not inside the transaction that is just ending.
+    queueMicrotask(() => {
+      if (this.destroyed) return;
+      dropInsertsOf(this.doc, e.id, ORIGIN_DISK);
+      this.diskMergedUnreported = true; // to be sent, like any file edit
+      this.scheduleEgest();
+    });
+  }
+
+  /** When a file another copy of this doc wrote was first seen ahead of its edits. */
+  private elsewhere: { hash: string; until: number } | null = null;
+
+  /**
+   * Did another copy of this doc (a second app open on the same folder) write
+   * or take in exactly these bytes? The disk base in the folder's index then
+   * already names them, and not from here. Their edits are on the way from the
+   * server; taken from the file as well they were in the note twice, and each
+   * copy then read the other's doubled file as a new edit. Look again in a
+   * while, and after `SHARED_FILE_WAIT_MS` read the file as usual: that copy
+   * may have stopped before it sent anything.
+   */
+  private async takenInElsewhere(fileHash: string, fileText: string): Promise<boolean> {
+    if (fileHash === this.diskBase || fileHash === this.lastWrittenHash || fileText === this.text.toString()) {
+      this.elsewhere = null;
+      return false;
+    }
+    if (this.elsewhere?.hash === fileHash && Date.now() >= this.elsewhere.until) return false;
+    const load = this.io.persistence.loadDiskBase;
+    if (!load) return false;
+    const base = await Promise.resolve(load.call(this.io.persistence, this.docId)).catch(() => null);
+    if (base !== fileHash || this.destroyed) return false;
+    if (this.elsewhere?.hash !== fileHash) this.elsewhere = { hash: fileHash, until: Date.now() + SHARED_FILE_WAIT_MS };
+    this.ingestDirty = true;
+    if (this.ingestTimer != null) this.clearT(this.ingestTimer);
+    this.ingestTimer = this.setT(() => {
+      this.ingestTimer = null;
+      void this.drainIngest();
+    }, SHARED_FILE_LOOK_MS);
+    return true;
   }
 
   private async mergeDiskRead(
@@ -774,6 +922,8 @@ export class NoteBridge {
     stopTracking: () => void,
     hadContent: boolean,
     fixedBase = false,
+    seenText?: string,
+    prePullText?: string,
   ): Promise<boolean> {
     let fileText: string;
     try {
@@ -809,6 +959,7 @@ export class NoteBridge {
     this.oversizeReported = false;
 
     const fileHash = await this.hash(fileText);
+    if (await this.takenInElsewhere(fileHash, fileText)) return false;
     // Every refusal below still SAW these bytes; the doc either holds them, is
     // meant to replace them, or was merged with them. When the doc state this
     // pass works from reads exactly these bytes (a file merely behind), keep it
@@ -817,6 +968,8 @@ export class NoteBridge {
     this.observe(
       fileHash,
       known.getText("content").toString() === fileText ? Y.encodeStateAsUpdate(known) : undefined,
+      fileText,
+      known === this.doc ? this.observedUpdates : -1,
     );
     if (fileHash === this.lastWrittenHash || fileHash === this.pendingMergedFileHash) {
       return false; // our own write or an already-merged disk input
@@ -839,6 +992,13 @@ export class NoteBridge {
       return false;
     }
     const current = getBaseline().getText("content").toString();
+    if (fileText === prePullText) {
+      // The doc as it was before the pull, written by someone else than this
+      // bridge: behind too.
+      this.lastWrittenHash = fileHash;
+      this.scheduleEgest();
+      return false;
+    }
     if (current === fileText) {
       // The file matches the doc as it was before a racing transaction or a
       // pull: it is behind, and the doc's newer text must reach it.
@@ -871,6 +1031,8 @@ export class NoteBridge {
     const blankFile =
       fileText.length === 0 ? current.length > 0 : isBlankTruncation(current, fileText);
     if (blankFile && !this.cfg.allowTruncateFromDisk) {
+      // Refused, not agreed with: no base for what is written there next.
+      this.observe(fileHash, null);
       if (fileText.length === 0) emptyFileRefiller()?.(this.docId, this._path);
       if (!this.truncateReported) {
         this.truncateReported = true;
@@ -924,7 +1086,19 @@ export class NoteBridge {
       return false;
     }
 
-    let diffs = computeDiff(current, fileText);
+    let diffs: Diff[];
+    if (seenText !== undefined && seenText !== current) {
+      diffs = rebaseDiff(seenText, current, fileText);
+      if (!diffs.some(([op]) => op !== DIFF_EQUAL)) {
+        // Nothing in the file is new to the doc: it is behind.
+        this.lastWrittenHash = fileHash;
+        this.observe(fileHash, null, fileText);
+        this.scheduleEgest();
+        return false;
+      }
+    } else {
+      diffs = computeDiff(current, fileText);
+    }
     if (fixedBase) {
       // The mirror image of "never re-diff older file bytes against newly
       // arrived peer content": never diff a file that ALREADY holds the
@@ -946,6 +1120,7 @@ export class NoteBridge {
         // Nothing of the file's own is left: it is behind the doc. Write the
         // doc out instead of merging.
         this.lastWrittenHash = fileHash;
+        this.observe(fileHash, null, fileText);
         this.scheduleEgest();
         return false;
       }
@@ -986,14 +1161,23 @@ export class NoteBridge {
     stopTracking();
     const target = getBaseline();
     const vector = target === this.doc ? null : Y.encodeStateVector(target);
-    target.transact(() => {
-      applyDiff(target.getText("content"), diffs);
-    }, ORIGIN_DISK);
+    const liveBefore = Y.encodeStateAsUpdate(this.doc);
+    const editId = applyFileDiff(target, diffs, ORIGIN_DISK);
     // `target` now reads exactly the file: the three-way base for a later
     // stale write (the branch's ops are all merged into the live doc below).
-    this.observe(fileHash, this.stateIfText(fileText, target));
+    // When it doesn't (text the doc already had was left out), the file's own
+    // text is the base.
+    this.observe(
+      fileHash,
+      this.stateIfText(fileText, target),
+      fileText,
+      target === this.doc ? this.observedUpdates : -1,
+    );
     if (vector) {
       Y.applyUpdate(this.doc, Y.encodeStateAsUpdate(target, vector), ORIGIN_DISK);
+    }
+    if (editId !== null) this.watchFileEdit(editId, liveBefore);
+    if (vector || seenText !== undefined) {
       // The peer's previous egest may already have finished while the read was
       // pending. Persist the merged result and do not re-ingest the same disk
       // input while that write is pending (including across retries).
@@ -1052,7 +1236,10 @@ export class NoteBridge {
           // A failed pass must not strand the queue behind it.
         }
       }
-      return this.runEgest();
+      // Waited for outside the turn: a held write must not stop reads.
+      const hold = this.destroyed ? null : this.io.writeHold?.(this._path);
+      if (hold) await hold.catch(() => {});
+      return this.inDiskTurn(() => this.runEgest());
     })();
     this.egestInFlight = run;
     return run.finally(() => {
@@ -1061,13 +1248,8 @@ export class NoteBridge {
   }
 
   private async runEgest(): Promise<void> {
+    // Let go meanwhile (a swap releases its notes without a write): nothing to do.
     if (this.destroyed) return;
-    const hold = this.io.writeHold?.(this._path);
-    if (hold) {
-      await hold.catch(() => {});
-      // Let go meanwhile (a swap releases its notes without a write): nothing to do.
-      if (this.destroyed) return;
-    }
     const content = this.text.toString();
     // The state these bytes come from, taken WITH them: the awaits below (the
     // hash, an IPC read) let a teammate's update in, and a state taken after
@@ -1075,6 +1257,7 @@ export class NoteBridge {
     // all. The next refused write then merged the newer file against the live
     // doc and diffed that update out as deletions for everyone.
     const contentState = Y.encodeStateAsUpdate(this.doc);
+    const contentAt = this.observedUpdates;
     // Data-loss guard: a doc that has never held content this session is either
     // un-hydrated or bound to the wrong doc_id. Writing its emptiness would wipe
     // a file that still has real bytes on disk, so refuse (a genuine clear-all
@@ -1164,7 +1347,7 @@ export class NoteBridge {
     this.lastWrittenHash = hash;
     // `writeFileAtomic` recorded it durably along with the write.
     this.diskBase = hash;
-    this.observe(hash, writtenState);
+    this.observe(hash, writtenState, undefined, contentAt);
     if (this.text.toString() === content) this.pendingMergedFileHash = null;
     this.clearWriteFailure();
     // Indexing is derived state: a failure here is worth a log, not a re-write.

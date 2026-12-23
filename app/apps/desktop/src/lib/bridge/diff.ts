@@ -4,7 +4,7 @@
 // than being clobbered by a blind overwrite (spec 03 §5).
 
 import { diff_match_patch, DIFF_DELETE, DIFF_EQUAL, DIFF_INSERT } from "diff-match-patch";
-import type * as Y from "yjs";
+import * as Y from "yjs";
 
 export type Diff = [number, string];
 
@@ -94,4 +94,143 @@ export function withoutPullInsertions(
     if (rest.length > 0) out.push([DIFF_INSERT, rest]);
   }
   return out;
+}
+
+/**
+ * What `base` → `file` changed, as a diff to apply to `live` (which moved on
+ * from `base` in its own way): a plain-text three-way merge, for when the doc
+ * state that read `base` is not known. Text only `live` has is never deleted.
+ */
+export function rebaseDiff(base: string, live: string, file: string): Diff[] {
+  // Stretches of `base` still in `live`: [start in base, start in live, length].
+  const kept: [number, number, number][] = [];
+  let b = 0;
+  let l = 0;
+  for (const [op, data] of computeDiff(base, live)) {
+    if (op === DIFF_EQUAL) kept.push([b, l, data.length]);
+    if (op !== DIFF_INSERT) b += data.length;
+    if (op !== DIFF_DELETE) l += data.length;
+  }
+  const out: Diff[] = [];
+  let done = 0; // how much of `live` is in `out`
+  const upTo = (at: number) => {
+    if (at > done) out.push([DIFF_EQUAL, live.slice(done, at)]);
+    done = Math.max(done, at);
+  };
+  let i = 0;
+  b = 0;
+  const changes = withoutPullInsertions(
+    computeDiff(base, file),
+    computeDiff(base, live),
+    computeDiff(live, file),
+  );
+  for (const [op, data] of changes) {
+    if (op === DIFF_INSERT) {
+      // Right after the last text before it that `live` still has.
+      while (i + 1 < kept.length && kept[i + 1][0] < b) i++;
+      const k = kept[i];
+      if (k && k[0] < b) upTo(k[1] + Math.min(b - k[0], k[2]));
+      out.push([DIFF_INSERT, data]);
+      continue;
+    }
+    const end = b + data.length;
+    if (op === DIFF_DELETE) {
+      for (let j = i; j < kept.length && kept[j][0] < end; j++) {
+        const [kb, kl, len] = kept[j];
+        const from = Math.max(b, kb);
+        const to = Math.min(end, kb + len);
+        if (from >= to) continue;
+        upTo(kl + from - kb);
+        out.push([DIFF_DELETE, live.slice(done, kl + to - kb)]);
+        done = kl + to - kb;
+      }
+    }
+    b = end;
+  }
+  upTo(live.length);
+  return out;
+}
+
+/** Ids of file edits start here, past every id Yjs picks itself (32 bits). */
+export const FILE_EDIT_IDS = 2 ** 32;
+
+/** Name `parts` with 52 bits (cyrb53). Not a secret, only a name. */
+function nameOf(parts: readonly string[]): number {
+  let a = 0xdeadbeef;
+  let b = 0x41c6ce57;
+  for (const s of parts) {
+    for (let i = 0; i <= s.length; i++) {
+      const c = i < s.length ? s.charCodeAt(i) : 0x1ffff; // where each part ends counts too
+      a = Math.imul(a ^ c, 2654435761);
+      b = Math.imul(b ^ c, 1597334677);
+    }
+  }
+  const x = Math.imul(a ^ (a >>> 16), 2246822507) ^ Math.imul(b ^ (b >>> 13), 3266489909);
+  const y = Math.imul(b ^ (b >>> 16), 2246822507) ^ Math.imul(a ^ (a >>> 13), 3266489909);
+  return FILE_EDIT_IDS + (((y >>> 0) & 0x7ffff) * 2 ** 32 + (x >>> 0));
+}
+
+/**
+ * Apply what a FILE changed to `doc` as operations every copy of Baalda that
+ * reads the same change from the same place makes identically: the client id is
+ * named after what is inserted and between which characters. Two apps on one
+ * folder, or a folder that OneDrive or iCloud also copies, take one edit in
+ * twice; under random ids both stayed, each copy wrote the doubled text back to
+ * the file, and the note grew. Same ids and same content merge into one.
+ *
+ * The id is only ever used with exactly these operations, so reusing it is safe:
+ * a doc that already holds them takes only the deletions. Returns the id, or
+ * null when nothing was inserted.
+ */
+export function applyFileDiff(doc: Y.Doc, diffs: Diff[], origin: unknown): number | null {
+  const name = "content";
+  let id: number | null = null;
+  if (diffs.some(([op]) => op === DIFF_INSERT)) {
+    const trial = new Y.Doc();
+    Y.applyUpdate(trial, Y.encodeStateAsUpdate(doc));
+    const before = Y.encodeStateVector(trial);
+    const mine = trial.clientID;
+    trial.transact(() => applyDiff(trial.getText(name), diffs));
+    const at = (o: { client: number; clock: number } | null | undefined) =>
+      o ? `${o.client === mine ? "self" : o.client}:${o.clock}` : "-";
+    const parts: string[] = [];
+    for (const s of Y.decodeUpdate(Y.encodeStateAsUpdate(trial, before)).structs) {
+      if (!(s instanceof Y.Item) || s.id.client !== mine) continue;
+      parts.push(at(s.origin as never), at(s.rightOrigin as never), (s.content as { str?: string }).str ?? "");
+    }
+    trial.destroy();
+    id = nameOf(parts);
+  }
+  const own = doc.clientID;
+  // Already in: this change was taken in before, here or by the other copy.
+  const known = id !== null && Y.getState(doc.store, id) > 0;
+  const todo = known ? diffs.filter(([op]) => op !== DIFF_INSERT) : diffs;
+  if (id !== null) doc.clientID = id;
+  try {
+    doc.transact(() => applyDiff(doc.getText(name), todo), origin);
+  } finally {
+    doc.clientID = own;
+  }
+  return known ? null : id;
+}
+
+/** Delete every character `client` typed into `doc` that is still there. */
+export function dropInsertsOf(doc: Y.Doc, client: number, origin: unknown): void {
+  const text = doc.getText("content");
+  const runs: [number, number][] = [];
+  let at = 0;
+  for (let it = text._start; it; it = it.right) {
+    if (it.deleted || !it.countable) continue;
+    if (it.id.client === client) runs.push([at, it.length]);
+    at += it.length;
+  }
+  if (runs.length === 0) return;
+  doc.transact(() => {
+    for (const [from, len] of runs.reverse()) text.delete(from, len);
+  }, origin);
+}
+
+/** The ids of file edits in `update`. */
+export function fileEditIds(update: Uint8Array): number[] {
+  return [...Y.decodeStateVector(Y.encodeStateVectorFromUpdate(update)).keys()].filter((c) => c >= FILE_EDIT_IDS);
 }

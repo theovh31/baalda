@@ -3,7 +3,7 @@ import type { IncomingMessage, Server as HttpServer } from "node:http";
 import type { Socket } from "node:net";
 import { config } from "../config.js";
 import { type PubSub, vaultTopic } from "./pubsub.js";
-import { decodeUserEvent, MESSAGES_CAP, TRANSFERS_CAP, USER_EVENTS_CAP, userTopic } from "./user-events.js";
+import { decodeUserEvent, MESSAGES_CAP, TRANSFERS_CAP, VAULT_LIST_CAP, USER_EVENTS_CAP, userTopic } from "./user-events.js";
 import { verifyVaultToken } from "../tokens/vault-token.js";
 import { listReadableDocsInVault, type SharedVaultReads } from "../permissions/vault-docs.js";
 import { bumpVaultSetGeneration } from "../permissions/set-builds.js";
@@ -186,6 +186,11 @@ export const TOMBSTONES_CAP = 2000;
 
 /** Most ids one `ready.covered` names; `coveredTruncated` says more exist. */
 export const COVERED_CAP = 2000;
+
+/** Presence frames one connection may send at once, and per second after that.
+ *  The app sends one when the open note or line changes. */
+export const PRESENCE_BURST = 30;
+const PRESENCE_PER_SEC = 10;
 
 export class VaultChannel {
   private readonly pubsub: PubSub;
@@ -681,8 +686,14 @@ class VaultConnection {
    */
   private aclRefreshStarted = 0;
   private aclRefreshApplied = 0;
-  /** An `acl-changed` named this member: the next applied refresh says `readableChanged`. */
-  private aclChangedForMe = false;
+  /**
+   * The first refresh that can see the last access change (0 = none waiting for
+   * its `reauth`), and the same for a change that named this member. A number and
+   * not a flag: a refresh for a teammate's note, begun before the change, can
+   * finish after it, and would use the news up without having seen it.
+   */
+  private aclMovedAt = 0;
+  private aclForMeAt = 0;
   /**
    * The connect-time readable set is read AFTER subscribing to the vault topic,
    * so an ACL change committed while the hello was in flight is never missed.
@@ -976,7 +987,7 @@ class VaultConnection {
     // Events addressed to this USER (an invitation to another vault, a change
     // to their messages) ride whichever vault channel they have open. Opt-in by
     // cap, per frame: an old client would not know the frame.
-    if (this.caps.has(USER_EVENTS_CAP) || this.caps.has(MESSAGES_CAP) || this.caps.has(TRANSFERS_CAP)) {
+    if (this.caps.has(USER_EVENTS_CAP) || this.caps.has(MESSAGES_CAP) || this.caps.has(TRANSFERS_CAP) || this.caps.has(VAULT_LIST_CAP)) {
       const offUser = await this.pubsub.subscribe(userTopic(this.userId), (p) => {
         const event = decodeUserEvent(p);
         if (!event || this.closed) return;
@@ -985,7 +996,9 @@ class VaultConnection {
             ? MESSAGES_CAP
             : event.t === "vault-transfer" || event.t === "vault-transfer-gone"
               ? TRANSFERS_CAP
-              : USER_EVENTS_CAP;
+              : event.t === "vaults-changed"
+                ? VAULT_LIST_CAP
+                : USER_EVENTS_CAP;
         if (this.caps.has(cap)) this.send(event);
       });
       if (this.closed || this.ws.readyState !== this.ws.OPEN) {
@@ -1215,6 +1228,20 @@ class VaultConnection {
       this.pendingPresence = frame;
       return;
     }
+    // Every frame goes to the whole team. Past a burst no person makes, only
+    // the latest is kept and sent when there is room again: what someone is
+    // viewing NOW is all that counts.
+    if (!this.admitPresence()) {
+      this.pendingPresence = frame;
+      this.presenceTimer ??= setTimeout(() => {
+        this.presenceTimer = null;
+        const latest = this.pendingPresence;
+        this.pendingPresence = null;
+        if (latest && !this.closed) this.handlePresence(latest);
+      }, 1000 / PRESENCE_PER_SEC);
+      return;
+    }
+    this.pendingPresence = null;
     this.myPresence = {
       docId: frame.docId,
       name: frame.name,
@@ -1230,6 +1257,18 @@ class VaultConnection {
       this.announced = true;
       void this.pubsub.publish(vaultTopic(this.vaultId), encodePubsubPresenceQuery());
     }
+  }
+
+  private presenceTimer: ReturnType<typeof setTimeout> | null = null;
+  private presenceCredit = PRESENCE_BURST;
+  private presenceCreditAt = Date.now();
+  private admitPresence(): boolean {
+    const now = Date.now();
+    this.presenceCredit = Math.min(PRESENCE_BURST, this.presenceCredit + ((now - this.presenceCreditAt) / 1000) * PRESENCE_PER_SEC);
+    this.presenceCreditAt = now;
+    if (this.presenceCredit < 1) return false;
+    this.presenceCredit -= 1;
+    return true;
   }
 
   /**
@@ -1668,7 +1707,8 @@ class VaultConnection {
       return;
     }
     // acl-changed: re-evaluate; drop revoked docs, backfill newly-granted ones.
-    if (msg.type === "acl-changed" && this.userId && msg.users.includes(this.userId)) this.aclChangedForMe = true;
+    this.aclMovedAt = this.aclRefreshStarted + 1;
+    if (msg.type === "acl-changed" && this.userId && msg.users.includes(this.userId)) this.aclForMeAt = this.aclMovedAt;
     void this.refreshAcl({ trigger: payload });
   }
 
@@ -1691,9 +1731,6 @@ class VaultConnection {
     // A newer refresh already applied a fresher read: this one is stale.
     if (seq < this.aclRefreshApplied || this.closed) return;
     this.aclRefreshApplied = seq;
-    // Consumed only by a refresh that sends its `reauth` (a stale one, or one
-    // that sends nothing, leaves it for the next).
-    const forMe = this.aclChangedForMe;
     const prev = this.readable;
     this.readable = next;
     // A doc that fell out because it was DELETED is not a revocation: the
@@ -1711,6 +1748,7 @@ class VaultConnection {
       }
     }
     let lost = 0;
+    let revoked = 0;
     let revokedBatch: string[] = [];
     for (const docId of prev) {
       if (!next.has(docId)) {
@@ -1727,6 +1765,7 @@ class VaultConnection {
         } else {
           this.send({ t: "drop", docId });
         }
+        revoked++;
         lost++;
       }
     }
@@ -1752,8 +1791,16 @@ class VaultConnection {
       // this one back up to 30 s, and a folder just shared took that long.
       // Also when the change was FOR this member and moved no doc (an empty
       // folder shared with them): the folder still has to reach their tree.
-      this.aclChangedForMe = false;
-      this.send(added.length > 0 || lost > 0 || forMe ? { t: "reauth", readableChanged: true } : { t: "reauth" });
+      // A teammate adding or deleting a note moves the set too, but nobody's
+      // access: said for those, every member's app sent its refused notes again
+      // each time anyone added a note. The `registry` frame covers them.
+      // Consumed only by a refresh that saw the change and sends its `reauth`.
+      const forMe = this.aclForMeAt > 0 && seq >= this.aclForMeAt;
+      const aclMoved = this.aclMovedAt > 0 && seq >= this.aclMovedAt;
+      if (forMe) this.aclForMeAt = 0;
+      if (aclMoved) this.aclMovedAt = 0;
+      const access = aclMoved || revoked > 0;
+      this.send((access && (added.length > 0 || lost > 0)) || forMe ? { t: "reauth", readableChanged: true } : { t: "reauth" });
     }
     if (added.length > 0 && this.vaultId) {
       // We can now see docs we couldn't before — ask the vault to re-announce
@@ -2026,6 +2073,7 @@ class VaultConnection {
     }
     this.closed = true;
     clearTimeout(this.helloTimer);
+    if (this.presenceTimer) clearTimeout(this.presenceTimer);
     this.giveBackHelloTurn();
     this.stopSampler();
     // Unpark every producer so its `awaitSendCapacity` returns false and the

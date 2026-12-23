@@ -164,16 +164,24 @@ pub fn write_note_cas(
         return Err(symlink_refusal(rel));
     }
 
-    if let Some(expected) = expected_sha {
+    let moved_on = |abs: &Path| -> AppResult<bool> {
+        let Some(expected) = expected_sha else { return Ok(false) };
         let current = match state {
-            PathState::Regular => sha256_file(&abs).map_err(io_ctx("read the note", &abs))?,
+            PathState::Regular => sha256_file(abs).map_err(io_ctx("read the note", abs))?,
             _ => sha256_hex(""),
         };
-        if current != expected {
-            return Ok(WriteNoteOutcome::Stale);
-        }
+        Ok(current != expected)
+    };
+    if moved_on(&abs)? {
+        return Ok(WriteNoteOutcome::Stale);
     }
 
+    // Windows gives a replaced file the new spelling, so a writer still holding
+    // the old capitals would rename the note back: write under the entry's own.
+    #[cfg(windows)]
+    let real = if state == PathState::Regular { own_spelling(&abs) } else { None };
+    #[cfg(windows)]
+    let abs: &Path = real.as_deref().unwrap_or(&abs);
     let file_name = abs
         .file_name()
         .and_then(|s| s.to_str())
@@ -187,12 +195,31 @@ pub fn write_note_cas(
         let _ = std::fs::remove_file(&tmp);
         return Err(io_ctx("write the note", &abs)(e));
     }
+    // Asked again right before the swap: a line another program added while the
+    // temp file was being written would be replaced by the older text.
+    match moved_on(&abs) {
+        Ok(false) => {}
+        other => {
+            let _ = std::fs::remove_file(&tmp);
+            return other.map(|_| WriteNoteOutcome::Stale);
+        }
+    }
     // rename is atomic on the same filesystem.
     if let Err(e) = std::fs::rename(&tmp, &abs) {
         let _ = std::fs::remove_file(&tmp);
         return Err(io_ctx("save the note", &abs)(e));
     }
     Ok(WriteNoteOutcome::Written)
+}
+
+/// An existing file's path with its last component as the disk spells it, asked
+/// of the file itself: no folder listing, since this runs on every save. `None`
+/// when the names differ by more than capitals (a short 8.3 name).
+#[cfg(windows)]
+fn own_spelling(abs: &Path) -> Option<PathBuf> {
+    let real = std::fs::canonicalize(abs).ok()?;
+    let (real, asked) = (real.file_name()?.to_str()?, abs.file_name()?.to_str()?);
+    (real.to_lowercase() == asked.to_lowercase()).then(|| abs.with_file_name(real))
 }
 
 /// Atomic write of an absolute path, with the data **fsync'd** before the
@@ -385,7 +412,13 @@ pub fn create_note(vault: &Path, parent_rel: &str, name: &str) -> AppResult<Stri
     // visible duplicate of the title the app already shows — and the heading the
     // old title-follow rule renamed the file from. Obsidian-exact: a new note is
     // a blank sheet.
-    std::fs::write(&abs, "")?;
+    // Never over a file that landed here since the check (a teammate's).
+    if let Err(e) = std::fs::OpenOptions::new().write(true).create_new(true).open(&abs) {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            return Err(AppError::new("a note with that name already exists"));
+        }
+        return Err(e.into());
+    }
     Ok(rel)
 }
 
@@ -583,7 +616,8 @@ pub fn copy_to_trash(vault: &Path, rel: &str, stamp: &str) -> AppResult<String> 
     let result = (|| -> AppResult<()> {
         std::fs::copy(&abs, &tmp)?;
         // This IS the only copy of the local version once the download lands.
-        std::fs::File::open(&tmp)?.sync_all()?;
+        // Windows flushes only a file opened for writing.
+        std::fs::OpenOptions::new().read(true).write(cfg!(windows)).open(&tmp)?.sync_all()?;
         std::fs::rename(&tmp, &dest)?;
         Ok(())
     })();
