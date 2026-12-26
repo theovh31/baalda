@@ -1,7 +1,8 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { Hono } from "hono";
 import { getCookie, setCookie, deleteCookie } from "hono/cookie";
-import { auth, googleEnabled, microsoftEnabled } from "../../auth/auth.js";
+import { auth, chatgptEnabled, googleEnabled, microsoftEnabled } from "../../auth/auth.js";
+import { loopbackTarget } from "../../auth/loopback.js";
 import { config } from "../../config.js";
 import { emailEnabled } from "../../email/mailer.js";
 import { mintDesktopCode, redeemDesktopCode } from "../../tokens/desktop-code.js";
@@ -31,8 +32,8 @@ export const desktopOauthRoutes = new Hono();
 /**
  * Which sign-in methods this server offers. Email+password sign-in is always
  * on; `passwordSignUp` is off under DISABLE_PASSWORD_SIGNUP; `signUpDomains`
- * lists SIGNUP_EMAIL_DOMAINS (null = any address). Google and
- * Microsoft are on only when the server has their OAuth creds. The desktop uses
+ * lists SIGNUP_EMAIL_DOMAINS (null = any address). Google,
+ * Microsoft and ChatGPT are on only when the server has their OAuth creds. The desktop uses
  * this to decide which "Continue with …" buttons and tabs to render.
  *
  * `passwordReset` / `invitationEmail` (issue #99) are both simply "can this
@@ -49,6 +50,7 @@ desktopOauthRoutes.get("/auth-methods", (c) => {
     signUpDomains: config.signupEmailDomains,
     google: googleEnabled,
     microsoft: microsoftEnabled,
+    chatgpt: chatgptEnabled,
     passwordReset: email,
     invitationEmail: email,
     // Email on AND an operator inbox (BUG_REPORT_EMAIL) — the desktop shows
@@ -56,22 +58,6 @@ desktopOauthRoutes.get("/auth-methods", (c) => {
     bugReport: bugReportsEnabled(),
   });
 });
-
-/**
- * Only ever redirect back to a loopback address — this endpoint hands out a
- * session-bearing code, so it must never become an open redirector.
- */
-function loopbackTarget(raw: string): URL | null {
-  let url: URL;
-  try {
-    url = new URL(raw);
-  } catch {
-    return null;
-  }
-  if (url.protocol !== "http:") return null;
-  if (url.hostname !== "127.0.0.1" && url.hostname !== "localhost") return null;
-  return url;
-}
 
 /** Better Auth's error codes are short snake_case (`email_doesn't_match` has
  *  an apostrophe); anything else becomes `unknown`. */
@@ -92,6 +78,20 @@ export const FRESH_SIGN_IN_MS = 10 * 60_000;
 const esc = (s: string) =>
   s.replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch]!);
 
+/** The "Continue with …" sign-ins this server offers, by the id the app sends. */
+const OFFERED: Record<string, { on: boolean; label: string }> = {
+  google: { on: googleEnabled, label: "Google" },
+  microsoft: { on: microsoftEnabled, label: "Microsoft" },
+  chatgpt: { on: chatgptEnabled, label: "ChatGPT" },
+};
+
+function offeredSignIns(): string {
+  const on = Object.values(OFFERED).filter((p) => p.on);
+  return on.length === 0
+    ? "a <em>Continue with…</em> button"
+    : on.map((p) => `<em>Continue with ${p.label}</em>`).join(" or ");
+}
+
 function confirmPage(target: URL, email: string, handle: string | null = null): string {
   return `<!doctype html><html><head><meta charset="utf-8"><title>Sign in to Baalda</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -99,7 +99,7 @@ function confirmPage(target: URL, email: string, handle: string | null = null): 
 button{font:inherit;padding:.6rem 1.2rem;border-radius:8px;border:0;background:#222;color:#fff;cursor:pointer}</style></head>
 <body><h1>Sign in to the Baalda app?</h1>
 <p>A program on this computer asks to sign in as <strong>${esc(email)}</strong>.</p>
-<p>Continue only if you just clicked <em>Continue with Google</em> or <em>Continue with Microsoft</em> in the Baalda app. If you did not, close this page.</p>
+<p>Continue only if you just clicked ${offeredSignIns()} in the Baalda app. If you did not, close this page.</p>
 <form method="post" action="/api/desktop-auth/finish">
 <input type="hidden" name="redirect" value="${esc(target.toString())}">${handle ? `
 <input type="hidden" name="handle" value="${esc(handle)}">` : ""}
@@ -151,7 +151,7 @@ desktopOauthRoutes.get("/desktop-auth/begin", async (c) => {
   const target = loopbackTarget(c.req.query("redirect") ?? "");
   if (!target) return c.text("Invalid redirect target", 400);
   const provider = c.req.query("provider");
-  if (!((provider === "google" && googleEnabled) || (provider === "microsoft" && microsoftEnabled))) {
+  if (!provider || !Object.hasOwn(OFFERED, provider) || !OFFERED[provider]!.on) {
     return c.text("Unknown sign-in provider", 400);
   }
   const finish = `${config.betterAuthUrl}/api/desktop-auth/finish?redirect=${encodeURIComponent(target.toString())}`;
@@ -163,13 +163,21 @@ desktopOauthRoutes.get("/desktop-auth/begin", async (c) => {
   const body = (await started.json().catch(() => null)) as { url?: string } | null;
   if (!started.ok || !body?.url) return c.text("Sign-in could not start", 502);
   for (const cookie of started.headers.getSetCookie?.() ?? []) c.header("Set-Cookie", cookie, { append: true });
-  setCookie(c, DESKTOP_FLOW_COOKIE, flowCookieValue(target.toString()), {
-    path: "/api/desktop-auth",
-    httpOnly: true,
-    sameSite: "Lax",
-    secure: config.betterAuthUrl.startsWith("https:"),
-    maxAge: FRESH_SIGN_IN_MS / 1000,
-  });
+  // Opened by a program, a browser says `none`; sent here by a web page, it
+  // names that. Such a page may have picked the address, so the person is asked
+  // at the end (no cookie: `finish` shows Continue and keeps no sign-in).
+  const openedBy = c.req.header("sec-fetch-site");
+  if (openedBy === undefined || openedBy === "none") {
+    setCookie(c, DESKTOP_FLOW_COOKIE, flowCookieValue(target.toString()), {
+      path: "/api/desktop-auth",
+      httpOnly: true,
+      sameSite: "Lax",
+      secure: config.betterAuthUrl.startsWith("https:"),
+      maxAge: FRESH_SIGN_IN_MS / 1000,
+    });
+  } else {
+    deleteCookie(c, DESKTOP_FLOW_COOKIE, { path: "/api/desktop-auth" });
+  }
   c.header("Cache-Control", "no-store");
   return c.redirect(body.url);
 });

@@ -320,9 +320,8 @@ desktop app signing in and syncing through it.
    [`deploy/coolify/README.md`](../deploy/coolify/README.md#gotchas-we-hit-testing-this)
    for the full detail if you're customizing it: `${VAR:?text}` means
    "prefilled default", not "error message", unlike bash; an unset `${VAR}`
-   reaches the container as an **empty string**, which this server's own env
-   fallback does not catch (the default has to live in the compose file's
-   `${VAR:-default}`, not in app code); and a since-fixed Coolify bug
+   reaches the container as an **empty string**, which this server reads as not
+   set; and a since-fixed Coolify bug
    ([#11664](https://github.com/coollabsio/coolify/issues/11664), fixed in
    **v4.3.19**) could corrupt a saved domain into a bare `https://`, aborting
    every deploy with `The string 'https://' is no valid url.` — if you hit
@@ -377,6 +376,7 @@ confirm `/health` and a real sync round-trip, then promote.
 | `COMPACTION_THRESHOLD` | no | `50` | Number of pending CRDT updates before the server compacts into a snapshot. |
 | `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | no | unset | Turns on **Continue with Google** ([Sign in with Google or Microsoft](#sign-in-with-google-or-microsoft)). |
 | `MICROSOFT_CLIENT_ID` / `MICROSOFT_CLIENT_SECRET` | no | unset | Turns on **Continue with Microsoft** (same section). |
+| `CHATGPT_CLIENT_ID` / `CHATGPT_CLIENT_SECRET` | no | unset | Turns on **Continue with ChatGPT** (same section). OpenAI gives out the client on request; leave the secret unset for a public client. |
 | `MICROSOFT_TENANT_ID` | no | `common` | Which Microsoft accounts may sign in: `common` (work and personal), `organizations` (work only), `consumers` (personal only), or your company's tenant id to let only your own staff in. |
 | `DISABLE_PASSWORD_SIGNUP` | no | `false` | `true`: no new email+password accounts; new people use Google or Microsoft. Existing passwords keep working. |
 | `SIGNUP_EMAIL_DOMAINS` | no | unset | Comma-separated email domains (`example.com,example.org`). Only addresses at these domains may create an account, by password, Google or Microsoft. Existing accounts keep signing in. ([Only your company's people](#only-your-companys-people)) |
@@ -411,7 +411,7 @@ confirm `/health` and a real sync round-trip, then promote.
 | `FREE_PEOPLE` / `FREE_SYNCED_VAULTS` / `FREE_AGENTS` | no | `2` / `1` / `1` | Team model, Free plan: people, synced vaults and agent accounts per account. Accounts that already hold more keep what they have. |
 | `ABUSE_MAX_NOTES` / `ABUSE_MAX_STORAGE_MB` | no | `1000` / `500` | Team model: the Free plan's per-vault limits on live notes and attachment storage (402 `note_limit_reached` / `storage_limit_reached`). The app reads them from `GET /api/billing/config` and shows them in the Upgrade window, so changing them needs no new release. Team vaults have no limit. Never applied with billing off. |
 | `FREE_STORAGE_EXISTING_EXTRA_MB` | no | `500` | Team model, Free plan: a vault that already existed when the attachment limit came in keeps every file it had and may add this many MB more before the limit applies to it. Vaults made later get `ABUSE_MAX_STORAGE_MB`. Files already on the server are never refused, and a new version of a file the server already holds is never held back. |
-| `AI_SETUP_URL` | no | `https://baalda.com/skills/setup.md` | The guide the app's "Set up with your AI" prompt points an AI at. The app reads it from `GET /health`; only an http(s) address is used. |
+| `AI_SETUP_URL` | no | `https://baalda.com/skills/setup.md` | The guide the app's "Set up with your AI" prompt points an AI at. The app reads it from `GET /health` and uses only an https address on baalda.com or on this server's own host. |
 | `UPGRADE_REMINDER_HOURS` | no | `168` | Team model, Free plan: after someone chooses "Not now" on the full-vault card, how many hours pass before it shows again. Another note held back for the limit brings it back at once. The app reads it from `GET /api/billing/config`, so changing it needs no new release. |
 | `FREE_NOTES_EXISTING_EXTRA` | no | `1000` | Team model, Free plan: a vault that already existed when the note limit came in keeps every note it had and may add this many more before the limit applies to it. Vaults made later get `ABUSE_MAX_NOTES`. Notes already on the server are never refused, whatever the numbers. |
 | `POLAR_SERVER` | no | `sandbox` | `sandbox` or `production` Polar environment. |
@@ -462,7 +462,7 @@ data can still be cleaned up. Billing-disabled self-hosts remain unlimited.
 | `S3_MULTIPART_PART_BYTES` | no | `16777216` | Bytes per multipart part (16 MB). Raised automatically if an object would need more than 10 000 parts. |
 | `DEEP_LINK_SCHEME` | no | `baalda` | URL scheme of the desktop app the server's pages bounce into. Set `baalda-staging` on the server behind the Staging app so production and staging links open the right app on a machine that has both. |
 | `EMAIL_FROM` | for email | unset | **Outbound email (optional).** Sender address, e.g. `Baalda <no-reply@example.com>`. With this and ONE transport below, password reset ("Forgot password?"), sign-up verification and invitation emails switch on. Unset ⇒ email off and none of those is offered (invitations are shared as a link instead). |
-| `SMTP_URL` | one transport | unset | Any SMTP server: `smtp://user:pass@host:587` (STARTTLS) or `smtps://user:pass@host:465` (TLS). |
+| `SMTP_URL` | one transport | unset | Any SMTP server: `smtp://user:pass@host:587` (STARTTLS) or `smtps://user:pass@host:465` (TLS). An `smtp://` server outside your own network must offer STARTTLS; add `?requireTLS=false` for one that can't. |
 | `RESEND_API_KEY` | one transport | unset | [Resend](https://resend.com) API key — the HTTPS alternative to SMTP. |
 | `EMAIL_TRANSPORT` | no | inferred | Force `smtp` \| `resend` \| `log` \| `memory` instead of inferring from the credential set. `log` prints emails to stdout (local dev); `memory` is the test suite's; both are refused in production. |
 
@@ -759,6 +759,14 @@ company. Otherwise sign-in is refused with "This email already has a Baalda
 account". A Microsoft account in someone else's organization could carry any
 address, so it must never be allowed to take over an account. New people simply
 get an account.
+
+**ChatGPT:** OpenAI gives sign-in clients to approved apps only. Ask for one on
+their [client ID page](https://developers.openai.com/siwc/request-client-id), and
+register the redirect URI `https://<your-server>/api/auth/callback/chatgpt`. Then
+set `CHATGPT_CLIENT_ID`, and `CHATGPT_CLIENT_SECRET` if OpenAI gave you a secret.
+Baalda asks only for the person's name and email, never their conversations.
+Someone whose email OpenAI has not confirmed can't sign in this way; a confirmed
+one lands in the Baalda account that already has that email, or gets a new one.
 
 **Only Google or Microsoft for new people:** set `DISABLE_PASSWORD_SIGNUP=true`.
 The app then hides **Sign up**, and invitations are accepted through the

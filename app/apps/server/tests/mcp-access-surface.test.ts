@@ -118,7 +118,6 @@ describe("MCP access-management HTTP surface", () => {
       "list_vaults",
       "whoami",
       "get_access_default",
-      "set_access_default",
       "list_resource_access",
       "manage_access",
       "list_groups",
@@ -145,6 +144,8 @@ describe("MCP access-management HTTP surface", () => {
       "get_skill",
       "read_skill_file",
     ]);
+    // It can remove text, so an AI app may ask before it runs.
+    expect(tools.get("edit_note").annotations).toMatchObject({ destructiveHint: true, idempotentHint: false });
     expect(tools.get("manage_access").inputSchema).toMatchObject({
       required: ["resources", "audience", "mode"],
       properties: {
@@ -155,11 +156,6 @@ describe("MCP access-management HTTP surface", () => {
         mode: { enum: ["private", "readonly", "open"] },
       },
     });
-    expect(tools.get("set_access_default").inputSchema.properties.mode.enum).toEqual([
-      "private",
-      "readonly",
-      "open",
-    ]);
   });
 
   it("annotates every tool so clients can tell readers from writers", async () => {
@@ -188,13 +184,16 @@ describe("MCP access-management HTTP surface", () => {
       "read_skill_file",
     ]);
     const destructive = new Set([
+      "edit_note",
       "delete_note",
       "delete_file",
       "delete_folder",
       "update_note",
       "manage_access",
       "manage_group",
-      "set_access_default",
+      "move_note",
+      "move_file",
+      "move_folder",
     ]);
     for (const tool of tools) {
       const a = tool.annotations;
@@ -209,6 +208,8 @@ describe("MCP access-management HTTP surface", () => {
       expect(a.destructiveHint, tool.name).toBe(destructive.has(tool.name));
       if (a.readOnlyHint) expect(a.idempotentHint, tool.name).toBe(true);
     }
+    // AI app directories refuse tools that name or sell a plan.
+    for (const tool of tools) expect(tool.description, tool.name).not.toMatch(/upgrade|subscription|pricing|\b(Pro|Plus|Team) plan/i);
     // Every name in the expectation sets is a real tool.
     const names = new Set(tools.map((t) => t.name));
     for (const n of [...readOnly, ...destructive]) expect(names.has(n), n).toBe(true);

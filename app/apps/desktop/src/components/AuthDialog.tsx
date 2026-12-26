@@ -4,6 +4,7 @@ import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { SmoothHeight } from "./onboarding/SmoothHeight";
 import { DEFAULT_SERVER_URL, PRODUCTION_SERVER_URL, type SocialProvider } from "../lib/api";
 import { authManager } from "../lib/auth/authManager";
+import { dropInviteForOtherServer } from "../lib/inviteFlow";
 import {
   type AuthStep,
   decideAuthStep,
@@ -36,12 +37,13 @@ import appIcon from "../assets/brand/app-icon.png";
 import { AsyncButton } from "./AsyncButton";
 import { serverFailureMessage } from "./serverFailureMessage";
 import { Spinner } from "./Spinner";
-import { GoogleGlyph, MicrosoftGlyph } from "./SignInGlyphs";
+import { ChatGptGlyph, GoogleGlyph, MicrosoftGlyph } from "./SignInGlyphs";
 
 /** The "Continue with …" buttons, in the order the card shows them. */
 const SOCIAL_SIGN_INS: { id: SocialProvider; label: SocialLabel; Glyph: typeof GoogleGlyph }[] = [
   { id: "google", label: "Google", Glyph: GoogleGlyph },
   { id: "microsoft", label: "Microsoft", Glyph: MicrosoftGlyph },
+  { id: "chatgpt", label: "ChatGPT", Glyph: ChatGptGlyph },
 ];
 
 const G = {
@@ -452,6 +454,7 @@ export function AuthDialog({
         setSocialOffered([
           ...(m.google ? (["google"] as const) : []),
           ...(m.microsoft ? (["microsoft"] as const) : []),
+          ...(m.chatgpt ? (["chatgpt"] as const) : []),
         ]);
         setPasswordSignUp(m.passwordSignUp !== false);
         setSignUpDomains(m.signUpDomains);
@@ -597,9 +600,10 @@ export function AuthDialog({
 
   // Stop waiting on the browser and return to the form so the user can retry or
   // sign in with email instead. The abandoned loopback listener harmlessly times
-  // out on its own; its late result is ignored via the generation check above.
+  // out on its own; its late result is never used (cancelProviderSignIn).
   const cancelSocialSignIn = () => {
     socialFlow.current++;
+    authManager.cancelProviderSignIn();
     setSocialBusy(null);
     useStore.setState({ authError: null });
   };
@@ -825,6 +829,7 @@ export function AuthDialog({
                 className="ad-secondary"
                 onClick={() => {
                   useStore.getState().clearServerLink();
+                  dropInviteForOtherServer(serverUrl);
                   setServerError(null);
                   setStep(stepAfterServer());
                 }}
@@ -889,6 +894,8 @@ export function AuthDialog({
                       onClick={() => void socialSignIn(id, label)}
                       disabled={busy || socialBusy != null}
                       aria-busy={socialBusy === id}
+                      // OpenAI asks every Sign in with ChatGPT button to carry this.
+                      data-oai-siwc-button={id === "chatgpt" ? "" : undefined}
                     >
                       <Glyph />
                       <span>{socialBusy === id ? "Waiting for your browser…" : `Continue with ${label}`}</span>

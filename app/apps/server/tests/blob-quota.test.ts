@@ -110,6 +110,48 @@ describe("storage quota", () => {
     expect(await res.json()).toMatchObject({ code: "storage_limit_reached" });
   });
 
+  it("uploads sent together don't each fit in the same room", async () => {
+    process.env.POLAR_ACCESS_TOKEN = "test-token";
+    await occupy(LIMIT_BYTES - PNG.byteLength - 2);
+    const sent = await Promise.all(
+      Array.from({ length: 6 }, (_, i) =>
+        app.fetch(
+          new Request(`http://local/api/vaults/${vaultId}/blobs`, {
+            method: "POST",
+            headers: { authorization: `Bearer ${owner.token}`, "content-type": "image/png", "x-rel-path": `attachments/p${i}.png` },
+            body: Buffer.concat([PNG, Buffer.from([i])]),
+          }),
+        ),
+      ),
+    );
+    expect(sent.map((r) => r.status).sort()).toEqual([201, 402, 402, 402, 402, 402]);
+  });
+
+  it("unfinished new versions of one file stop being free after a few", async () => {
+    process.env.POLAR_ACCESS_TOKEN = "test-token";
+    const held = await occupy(LIMIT_BYTES);
+    const relPath = `attachments/${held}.png`;
+    const again = () => intent(owner, { ...newUpload(), relPath });
+    const seen: number[] = [];
+    for (let i = 0; i < 6; i++) seen.push((await again()).status);
+    expect(seen).toEqual([200, 200, 200, 200, 402, 402]);
+  });
+
+  it("files only a restore point keeps are free up to one more allowance", async () => {
+    process.env.POLAR_ACCESS_TOKEN = "test-token";
+    await pool.query("INSERT INTO vault_checkpoints (id, vault_id, kind) VALUES ('cp', $1, 'manual')", [vaultId]);
+    const pin = (path: string, bytes: number) =>
+      pool.query(
+        `INSERT INTO vault_checkpoint_blobs (checkpoint_id, vault_id, rel_path, sha256, size, storage_provider, storage_key)
+         VALUES ('cp', $1, $2, $3, $4, 's3', $2)`,
+        [vaultId, path, createHash("sha256").update(path).digest("hex"), bytes],
+      );
+    await pin("a", LIMIT_BYTES);
+    expect((await intent(owner, newUpload())).status).toBe(200);
+    await pin("b", LIMIT_BYTES);
+    expect((await intent(owner, newUpload())).status).toBe(402);
+  });
+
   it("counts pending rows in reported storage", async () => {
     process.env.POLAR_ACCESS_TOKEN = "test-token";
     await occupy(LIMIT_BYTES, "pending");
@@ -243,10 +285,10 @@ describe("attachment allowance of vaults made before the Free limit", () => {
     expect(body.limitBytes).toBe(had + extra);
   });
 
-  it("a new version at an attachment's path replaces the older one, so the limit stays true", async () => {
-    process.env.POLAR_ACCESS_TOKEN = "test-token";
+  it("versions of one attachment are all kept, and past the first new one each counts in full", async () => {
+    await occupy(LIMIT_BYTES - PNG.byteLength - 1);
     const rel = `attachments/${randomUUID()}.png`;
-    for (let i = 0; i < 3; i++) {
+    for (const [i, status] of [201, 201, 402].entries()) {
       const body = Buffer.concat([PNG, Buffer.from([i])]);
       const res = await app.fetch(
         new Request(`http://local/api/vaults/${vaultId}/blobs`, {
@@ -255,13 +297,13 @@ describe("attachment allowance of vaults made before the Free limit", () => {
           body,
         }),
       );
-      expect(res.status).toBe(201);
+      expect(res.status).toBe(status);
     }
     const { rows } = await pool.query<{ size: string }>(
       "SELECT size FROM blobs WHERE vault_id = $1 AND rel_path = $2 AND status = 'ready'",
       [vaultId, rel],
     );
-    expect(rows.map((r) => Number(r.size))).toEqual([PNG.byteLength + 1]);
+    expect(rows).toHaveLength(2);
   });
 
   it("a new version of an attachment the server holds is never held back", async () => {
